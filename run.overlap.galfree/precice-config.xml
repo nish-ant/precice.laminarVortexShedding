@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<precice-configuration>
+  <log>
+    <sink
+      filter="%Severity% > debug and %Rank% = 0"
+      format="---[precice] %ColorizedSeverity% %Message%"
+      enabled="true" />
+  </log>
+
+  <solver-interface dimensions="3">
+    <data:scalar name="Pressure" />
+    <data:vector name="Velocity" />
+    <data:scalar name="PressureGradient" />
+
+    <mesh name="hf-Mesh">
+      <use-data name="Pressure" />
+      <use-data name="Velocity" />
+      <use-data name="PressureGradient" />
+    </mesh>
+
+    <mesh name="lf-Mesh">
+      <use-data name="Pressure" />
+      <use-data name="Velocity" />
+      <use-data name="PressureGradient" />
+    </mesh>
+
+    <participant name="hf">
+      <use-mesh name="hf-Mesh" provide="yes" />
+      <use-mesh name="lf-Mesh" from="lf" />
+      <write-data name="PressureGradient" mesh="hf-Mesh" />
+      <read-data name="Pressure" mesh="hf-Mesh" />
+      <read-data name="Velocity" mesh="hf-Mesh" />
+      <mapping:nearest-neighbor
+        direction="read"
+        from="lf-Mesh"
+        to="hf-Mesh"
+        constraint="consistent" />
+    </participant>
+
+    <participant name="lf">
+      <use-mesh name="lf-Mesh" provide="yes" />
+      <use-mesh name="hf-Mesh" from="hf" />
+      <read-data name="PressureGradient" mesh="lf-Mesh" />
+      <write-data name="Pressure" mesh="lf-Mesh" />
+      <write-data name="Velocity" mesh="lf-Mesh" />
+      <mapping:nearest-neighbor
+        direction="read"
+        from="hf-Mesh"
+        to="lf-Mesh"
+        constraint="consistent" />
+    </participant>
+
+    <m2n:sockets from="lf" to="hf" exchange-directory="../" network="ib0" />
+
+    <coupling-scheme:serial-explicit>
+      <participants first="lf" second="hf" />
+      <time-window-size value="0.01" />
+      <max-time value="30.0" />
+      <exchange data="PressureGradient" mesh="hf-Mesh" from="hf" to="lf" />
+      <exchange data="Pressure" mesh="lf-Mesh" from="lf" to="hf" />
+      <exchange data="Velocity" mesh="lf-Mesh" from="lf" to="hf" />
+    </coupling-scheme:serial-explicit>
+
+    <!-- <coupling-scheme:serial-implicit>
+      <participants first="lf" second="hf" />
+      <max-time value="50.0" />
+      <time-window-size value="0.01" />
+      <max-iterations value="200" />
+      <relative-convergence-measure data="Pressure" mesh="hf-mesh" limit="1e-10"/>
+      <relative-convergence-measure data="Velocity" mesh="hf-mesh" limit="1e-10"/>
+      <exchange data="Pressure" mesh="lf-Mesh" from="lf" to="hf" />
+      <exchange data="Velocity" mesh="lf-Mesh" from="lf" to="hf" />
+    </coupling-scheme:serial-implicit>
+    -->
+
+  </solver-interface>
+</precice-configuration>

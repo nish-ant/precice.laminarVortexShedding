@@ -1,0 +1,142 @@
+#!/bin/bash
+#
+#SBATCH --job-name=lvs.solve
+#SBATCH --output=log.solve.1
+#
+#SBATCH --ntasks=12
+#SBATCH --time=0-12:00:00
+#SBATCH --partition=preemptible
+#SBATCH --ear=off
+
+echo "#############################"
+echo "User:" $USER
+echo "Date:" `date`
+echo "Host:" `hostname`
+echo "Directory:" `pwd`
+echo "SLURM_JOBID:" $SLURM_JOBID
+echo "SLURM_SUBMIT_DIR:" $SLURM_SUBMIT_DIR
+echo "SLURM_JOB_NODELIST:" $SLURM_JOB_NODELIST
+echo "SLURM_TASKS_PER_NODE:" $SLURM_TASKS_PER_NODE
+echo "#############################"
+
+#- Ensure only owner can read the output
+umask 0077
+
+export SLURM_COMP_VERBOSE=3
+export SLURM_LOADER_VERBOSE=3
+
+#- User input
+np=12
+ms="m0.1"
+runNumber=1
+
+#- Cronjob to erase coordinates in postProcessing/internalField/*/cloud_*.xy 
+#- 1: enabled, 0: disabled
+cronEraseFlag=0
+
+#- Erase coordinates: Specify last time directory to ignore 
+#-      'none'  : Run for all time steps
+#-      'auto'  : Automatically detect last time directory and replace with a (int/float) value
+#-      <value> : (int/float) Specify valid last time step from postProcessing/internalField
+#- NOTE: Only applicable for cronEraseFlag=0.
+lastTimeErase='none'
+
+#- Source the bash profile and then call the appropriate OpenFOAM version function
+source /gpfs/home/nkumar001/.bash_profile
+module purge
+module load gcc/7.3.0
+module load openmpi/4.1.1/gcc/11.2.0
+#
+source /gpfs/home/nkumar001/tools/spack/share/spack/setup-env.sh
+spack env activate preciceFoam 
+
+#- Set Open MPI MCA parameters
+export OMPI_MCA_oob=tcp
+export OMPI_MCA_btl_openib_allow_ib=1
+export OMPI_MCA_btl_tcp_if_include=ib0
+
+parentDIR=$(pwd)
+
+#- Automatically detect last time directory for coordinate erase
+#- NOTE: Replace variable $lastTimeErase with the time value instead of creating a new variable
+timeEraseFile=$parentDIR/postProcessing/internalField/listDif.tmp
+if [ "$lastTimeErase" == "auto" -a -f "$timeEraseFile" ]; then
+    lastTimeErase=$(tac $timeEraseFile |egrep -m 1 .)
+fi
+
+#- Scheduler for modifying output files
+endFlag=0
+stage="runTime"
+snapsInternalDIR=$parentDIR/postProcessing/internalField
+coordInternalFILE=$parentDIR/system/sampling/pointCloud.dat
+eraseCmd="$parentDIR/system/sampling/eraseCoordinatesAuto.sh \
+    $snapsInternalDIR $coordInternalFILE $endFlag $lastTimeErase $cronEraseFlag"
+if [ $cronEraseFlag -eq 1 ]; then
+    cronJob="*/1 * * * * $eraseCmd"
+    ( crontab -l | grep -v -F "$eraseCmd" ; echo "$cronJob" ) | crontab -
+fi
+
+#- Get the control dictionary for this particular run.
+cp system/controlDict.$runNumber system/controlDict
+
+#- Copy relevant pointCloud file
+cp system/sampling/pointCloud.${ms}.overlap.dat system/sampling/pointCloud.dat
+
+start=`date +%s.%N`
+
+#- Launch using primitive commands
+# -----------------------------------------------------------------
+# mpirun -np $np icoFoam -parallel > log.icoFoam.$runNumber 2>&1
+mpirun -np $np pimpleFoam -parallel > log.pimpleFoam.$runNumber 2>&1
+
+#- Reconstruct
+reconstructPar -latestTime > log.reconstructPar.latestTime 2>&1
+reconstructPar -time '150,200' > log.reconstructPar 2>&1
+
+foamToVTK -noZero > log.foamToVTK 2>&1
+
+# -----------------------------------------------------------------
+
+end=`date +%s.%N`
+
+echo "Runtime:" $( echo "$end - $start" | bc -l )
+
+#- Plot
+# gnuplot plot_ClCd.p
+
+#- Erase coordinates
+if [ $cronEraseFlag -eq 0 ]; then
+    start=`date +%s.%N`
+    $eraseCmd > $parentDIR/log.eraseCoordinates.$stage 2>&1
+    end=`date +%s.%N`
+    echo "Time elapsed for erasing internal coordinates:" $( echo "$end - $start" | bc -l )
+fi
+
+#- Modify output files left out by scheduler and stop
+if [ $cronEraseFlag -eq 1 ]; then
+    endFlag=1
+    stage="endTime"
+    $eraseCmd > $parentDIR/log.eraseCoordinates.$stage 2>&1
+
+    #- Remove crontab entries
+    ( crontab -l | grep -v -F "$eraseCmd" ) | crontab -
+fi
+
+#- Erase boundary files
+snapsBoundaryDIR=$parentDIR/postProcessing/boundaryField
+coordBoundaryFILENAME=$parentDIR/system/sampling/getBoundaryPoints/faceCenter
+touch ${coordBoundaryFILENAME}.xy
+if [ -d $snapsBoundaryDIR ] && [ $cronEraseFlag -eq 0 ]; then
+    stage="boundary"
+    start=`date +%s.%N`
+    $parentDIR/system/sampling/eraseCoordinatesAuto.sh \
+        $snapsBoundaryDIR ${coordBoundaryFILENAME}.xy $endFlag $lastTimeErase $cronEraseFlag \
+        > $parentDIR/log.eraseCoordinates.$stage 2>&1
+    end=`date +%s.%N`
+    echo "Time elapsed for erasing boundary coordinates:" $( echo "$end - $start" | bc -l )
+fi
+#- Include parentheses
+#- SEE: https://stackoverflow.com/a/18061775/7473705
+awk '$1="( "$1, $3=$3" )"' ${coordBoundaryFILENAME}.xy > ${coordBoundaryFILENAME}.dat
+
+# --------------------------------------------------------------EOF

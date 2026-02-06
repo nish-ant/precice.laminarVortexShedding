@@ -1,0 +1,171 @@
+#!/bin/bash
+#
+#SBATCH --job-name=pod.lvs
+#SBATCH --output=log.%x
+#
+#SBATCH --ntasks=32
+#SBATCH --time=0-24:00:00
+#SBATCH --partition=imb,imb-resources,preemptible
+#SBATCH --ear=off
+
+echo "#############################"
+echo "User:" $USER
+echo "Submit time:" $(squeue -u $USER -o '%30j %20V' | \
+    grep -e $SLURM_JOB_NAME | awk '{print $2}')
+echo "Host:" `hostname`
+echo "Directory:" `pwd`
+echo "SLURM_JOBID:" $SLURM_JOBID
+echo "SLURM_JOB_NAME:" $SLURM_JOB_NAME
+echo "SLURM_SUBMIT_DIR:" $SLURM_SUBMIT_DIR
+echo "SLURM_JOB_NODELIST:" $SLURM_JOB_NODELIST
+echo "#############################"
+
+#- Ensure only owner can read the output
+umask 0077
+
+export SLURM_COMP_VERBOSE=3
+export SLURM_LOADER_VERBOSE=3
+
+#- User input
+#- NOTE: Also verify parameters in preProcessing/ files
+#- Number of cores to perform POD
+nProcs=32
+#- Field
+arrFields=("p" "U")
+#- Relative information criterion
+ric=1
+#- Maximum number of modes to preserve
+nModeMax=15
+
+#- Select boundary-coupled or overlapped case
+caseID='overlap' # 'overlap.galfree' 'couple' 'overlap'
+
+#- Identifier string: `np<nProcs>_<field-names>_N<nModes>`
+fldstr=$(printf "%s-" "${arrFields[@]}" | rev | cut -c 2- | rev)
+runID="Re100.run.${caseID}.np${nProcs}_${fldstr}_N${nModeMax}"
+
+#- Generate VTK files
+vtkFLAG=1
+
+#- Logging
+echo -e "\n"
+echo "########### INPUT ###########"
+echo "nProcs:" $nProcs
+echo "fld:" ${arrFields[*]}
+echo "ric:" $ric
+echo "nModeMax:" $nModeMax
+echo "runID:" $runID
+
+#- Source
+source /gpfs/home/nkumar001/.bash_profile
+module purge
+module load gcc/7.3.0
+#-
+pythonPATH="/gpfs/home/nkumar001/anaconda3/envs/sowfa/bin/python"
+#- Path to POD executable
+PODEXE="/gpfs/home/nkumar001/rom4wt/POD/cmake-build-release/bin/POD"
+
+#- Set Open MPI MCA parameters
+export OMPI_MCA_oob=tcp
+export OMPI_MCA_btl_openib_allow_ib=1
+export OMPI_MCA_btl_tcp_if_include=ib0
+
+parentDIR=$(pwd)
+podDIR="${parentDIR}/pod.${runID}"
+rm -rf $podDIR
+mkdir -p $podDIR
+
+#- Generate list of sample point paths
+#- NOTE: Can be automated or provided manually 
+#- SEE: https://stackoverflow.com/a/3572628/7473705
+samplesFILE=${parentDIR}/preProcessing/input/samplePaths.dat
+
+#- Select relevant snapshot input and output directories
+#- NOTE: Relative paths are wrt directories in $samplesFILE
+if [[ $caseID == "couple" ]]; then
+    snapsRELPATH=postProcessing/boundaryField
+    coordRELPATH=system/sampling/getBoundaryPoints/faceCenter.xy
+    snapsDIR="${podDIR}/boundaryField"
+elif [[ $caseID == overlap* ]]; then
+    snapsRELPATH=postProcessing/internalField
+    coordRELPATH=system/sampling/pointCloud.xy
+    snapsDIR="${podDIR}/internalField"
+fi
+snapsSourceDIR=$(head -n 1 $samplesFILE)/${snapsRELPATH}
+
+#- Generate list of time steps used for POD
+timeList="${podDIR}/snapshotTimes"
+#- Option 1: Custom time list
+${parentDIR}/preProcessing/createTimeList.sh $snapsSourceDIR $timeList
+#- Option 2: Automatic time list
+# /usr/bin/ls -A -1v $snapsDIR | grep -E '^[0-9.]+$' > $timeList 2>&1
+
+#- Snapshots directory
+echo -e "\nReading snapshots...\n"
+timeListSamples=${timeList}.samples
+#- NOTE: Array MUST be the last argument in bash
+#- SEE: https://askubuntu.com/a/995110/446303
+start=`date +%s.%N`
+mkdir -p $snapsDIR
+${parentDIR}/preProcessing/createSnapshots.sh $timeList $timeListSamples \
+    $parentDIR $snapsDIR $snapsRELPATH $coordRELPATH "${arrFields[@]}"
+end=`date +%s.%N`
+echo "Runtime:" $( echo "$end - $start" | bc -l )
+
+start=`date +%s.%N`
+if [ -e "$PODEXE" ]; then
+    t0=$(head -n 1 $timeListSamples)
+    for fld in "${arrFields[@]}"; do
+        #- Initialize output directories
+        chronosDIR="${podDIR}/chronos.${fld}"
+        modesDIR="${podDIR}/modes.${fld}"
+        # modeVtkDIR=${podDIR}/VTK.${fld}
+        mkdir -p $chronosDIR $modesDIR # $modeVtkDIR
+
+        #- Get size of variable
+        fldt0FILE=${snapsDIR}/${t0}/cloud_${fld}.xy
+        varSize=$(head -n 1 $fldt0FILE | awk '{print NF}')
+
+        echo -e "\n"
+        echo "####### Field: ${fld} #######"
+        echo -e "\nRunning POD script ...\n"
+        set -o xtrace
+        time $PODEXE -i $snapsDIR \
+            -tf $timeListSamples \
+            -pcfn cloud_${fld}.xy \
+            -c $chronosDIR \
+            -m $modesDIR \
+            -ric $ric \
+            -v $varSize \
+            -nm $nModeMax \
+            -np $nProcs > ${podDIR}/log.pod.${fld} 2>&1
+        set +o xtrace
+
+        #- Python script to evaluate RIC
+        echo -e "\nEvaluating RIC..."
+        time $pythonPATH ${parentDIR}/postProcessing/calculateRIC.py \
+            $chronosDIR $nModeMax > ${podDIR}/log.ric.${fld} 2>&1
+
+        #- Python script to save modes as VTK
+        # if [ $vtkFLAG -eq 1 -a $fld = "U" ]; then
+        if [ $vtkFLAG -eq 1 ]; then
+            echo -e "\nGenerating VTK files of modes..."
+            time $pythonPATH ${parentDIR}/postProcessing/plot/modeToVTK.py \
+                $modesDIR $varSize $nModeMax \
+                > ${podDIR}/log.modeToVTK.${fld} 2>&1
+        fi
+    done
+
+    echo "DONE!"
+    # exit 0
+else
+    echo "$PODEXE not found. Please compile and install."
+    exit 1
+fi
+end=`date +%s.%N`
+echo "Runtime:" $( echo "$end - $start" | bc -l )
+
+#- Copy log file
+cp log.$SLURM_JOB_NAME ${podDIR}/log.runscript.pod.${runID}
+
+# --------------------------------------------------------------EOF

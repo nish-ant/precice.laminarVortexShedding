@@ -1,0 +1,101 @@
+#!/bin/bash
+#
+#SBATCH --job-name=lvs.preprocess
+#SBATCH --output=log.preprocess
+#
+#SBATCH --ntasks=12
+#SBATCH --time=0-12:00:00
+#SBATCH --partition=preemptible
+#SBATCH --ear=off
+
+echo "#############################"
+echo "User:" $USER
+echo "Date:" `date`
+echo "Host:" `hostname`
+echo "Directory:" `pwd`
+echo "SLURM_JOBID:" $SLURM_JOBID
+echo "SLURM_SUBMIT_DIR:" $SLURM_SUBMIT_DIR
+echo "SLURM_JOB_NODELIST:" $SLURM_JOB_NODELIST
+echo "SLURM_TASKS_PER_NODE:" $SLURM_TASKS_PER_NODE
+echo "#############################"
+
+#- Ensure only owner can read the output
+umask 0077
+
+export SLURM_COMP_VERBOSE=3
+export SLURM_LOADER_VERBOSE=3
+
+#- User input
+np=12
+ms="m0.1"
+runNumber=0
+
+#- Load modules
+module purge
+module load gcc/7.3.0
+module load openmpi/4.1.1/gcc/11.2.0
+#
+source /gpfs/home/nkumar001/tools/spack/share/spack/setup-env.sh
+spack env activate preciceFoam 
+
+#- Set Open MPI MCA parameters
+export OMPI_MCA_oob=tcp
+export OMPI_MCA_btl_openib_allow_ib=1
+export OMPI_MCA_btl_tcp_if_include=ib0
+
+parentDIR=$(pwd)
+
+#- Get the control dictionary for this particular run.
+cp system/controlDict.$runNumber system/controlDict
+
+start=`date +%s.%N`
+
+#- Launch using primitive commands
+# -----------------------------------------------------------------
+#- Convert gmsh to OpenFOAM
+#- NOTE: Modification in constant/polyMesh/boundary: 
+#-      frontAndBack
+#-          type            empty;
+#-          physicalType    empty;
+#-          inGroups        1(empty);
+#-          nFaces          ...;
+#-          startFace       ...;
+#-      cylinderWalls
+#-          type            wall;
+#-          physicalType    wall;
+#-          inGroups        1(wall);
+#-          nFaces          ...;
+#-          startFace       ...;
+boundaryFile="constant/polyMesh/boundary.${ms}"
+if [ -f "$boundaryFile" ]; then
+    echo "WARNING: File constant/polyMesh/boundary exists. Verify if correct."
+    mv $boundaryFile ${boundaryFile}.bak
+else
+    echo "ERROR: Failed to find constant/polyMesh/boundary. Run gmshToFoam."
+fi
+
+gmshToFoam cylinder.${ms}.msh > log.gmshToFoam 2>&1
+
+#- Restore boundaryFile
+mv ${boundaryFile}.bak "constant/polyMesh/boundary"
+
+renumberMesh -overwrite > log.renumberMesh 2>&1
+decomposePar > log.decomposePar 2>&1
+checkMesh > log.checkMesh 2>&1
+
+#- Generate sampling points at boundary
+#- NOTE: Requires HF mesh that will be coupled
+# ./system/sampling/getBoundaryPoints/run.sampleFaceCenter.sh > log.sampleFaceCenter 2>&1
+
+#- Postprocess
+for i in $(seq 0 $((${np}-1))); do 
+    touch processor${i}/block${i}.foam
+done
+
+# -----------------------------------------------------------------
+
+end=`date +%s.%N`
+
+echo "Runtime:" $( echo "$end - $start" | bc -l )
+
+# --------------------------------------------------------------EOF
